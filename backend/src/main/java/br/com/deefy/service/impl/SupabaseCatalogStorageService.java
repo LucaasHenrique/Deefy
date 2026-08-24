@@ -5,6 +5,14 @@ import br.com.deefy.service.CatalogStorageService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import java.io.IOException;
 import java.net.URI;
@@ -43,7 +51,10 @@ public class SupabaseCatalogStorageService implements CatalogStorageService {
     private final String serviceRoleKey;
     private final String publicBaseUrl;
     private final String imageBucket;
-    private final String musicBucket;
+    private final S3Client s3Client;
+    private final Region s3Region;
+    private final String musicS3Bucket;
+    private final String musicS3PublicBaseUrl;
     private final long imageMaxSizeBytes;
     private final long audioMaxSizeBytes;
 
@@ -52,17 +63,50 @@ public class SupabaseCatalogStorageService implements CatalogStorageService {
             @Value("${supabase.service-role-key:}") String serviceRoleKey,
             @Value("${supabase.storage.public-base-url:}") String publicBaseUrl,
             @Value("${supabase.storage.image-bucket:imagens}") String imageBucket,
-            @Value("${supabase.storage.music-bucket:musicas}") String musicBucket,
             @Value("${supabase.storage.image-max-size-bytes:10485760}") long imageMaxSizeBytes,
-            @Value("${supabase.storage.audio-max-size-bytes:52428800}") long audioMaxSizeBytes
+            @Value("${supabase.storage.audio-max-size-bytes:52428800}") long audioMaxSizeBytes,
+            @Value("${aws.region:us-east-1}") String awsRegion,
+            @Value("${aws.access-key-id:}") String awsAccessKeyId,
+            @Value("${aws.secret-access-key:}") String awsSecretAccessKey,
+            @Value("${storage.music.s3.bucket:}") String musicS3Bucket,
+            @Value("${storage.music.s3.public-base-url:}") String musicS3PublicBaseUrl
+    ) {
+        this(
+                projectUrl,
+                serviceRoleKey,
+                publicBaseUrl,
+                imageBucket,
+                imageMaxSizeBytes,
+                audioMaxSizeBytes,
+                createS3Client(normalizeAwsRegion(awsRegion), awsAccessKeyId, awsSecretAccessKey),
+                Region.of(normalizeAwsRegion(awsRegion)),
+                musicS3Bucket,
+                musicS3PublicBaseUrl
+        );
+    }
+
+    SupabaseCatalogStorageService(
+            String projectUrl,
+            String serviceRoleKey,
+            String publicBaseUrl,
+            String imageBucket,
+            long imageMaxSizeBytes,
+            long audioMaxSizeBytes,
+            S3Client s3Client,
+            Region s3Region,
+            String musicS3Bucket,
+            String musicS3PublicBaseUrl
     ) {
         this.projectUrl = stripTrailingSlash(projectUrl);
         this.serviceRoleKey = serviceRoleKey;
         this.publicBaseUrl = stripTrailingSlash(publicBaseUrl);
         this.imageBucket = imageBucket;
-        this.musicBucket = musicBucket;
         this.imageMaxSizeBytes = imageMaxSizeBytes;
         this.audioMaxSizeBytes = audioMaxSizeBytes;
+        this.s3Client = s3Client;
+        this.s3Region = s3Region;
+        this.musicS3Bucket = musicS3Bucket == null ? "" : musicS3Bucket.trim();
+        this.musicS3PublicBaseUrl = stripTrailingSlash(musicS3PublicBaseUrl);
     }
 
     @Override
@@ -78,11 +122,30 @@ public class SupabaseCatalogStorageService implements CatalogStorageService {
         validateFile(file, ALLOWED_AUDIO_TYPES, audioMaxSizeBytes, "áudio", "MP3, WAV, OGG, WEBM ou FLAC");
         String contentType = normalizedContentType(file);
         String objectPath = "catalog/audio/%s.%s".formatted(UUID.randomUUID(), extensionFor(file, contentType));
-        return upload(file, musicBucket, objectPath, contentType);
+        return uploadAudioToS3(file, objectPath, contentType);
+    }
+
+    private String uploadAudioToS3(MultipartFile file, String objectPath, String contentType) {
+        validateAudioStorageConfiguration();
+
+        try {
+            PutObjectRequest request = PutObjectRequest.builder()
+                    .bucket(musicS3Bucket)
+                    .key(objectPath)
+                    .contentType(contentType)
+                    .build();
+
+            s3Client.putObject(request, RequestBody.fromBytes(file.getBytes()));
+            return buildS3PublicUrl(objectPath);
+        } catch (IOException e) {
+            throw new ProfilePhotoStorageException("Não foi possível ler o arquivo de áudio enviado.", e);
+        } catch (S3Exception e) {
+            throw new ProfilePhotoStorageException("Falha ao enviar áudio para o bucket S3.", e);
+        }
     }
 
     private String upload(MultipartFile file, String bucket, String objectPath, String contentType) {
-        validateConfiguration(bucket);
+        validateSupabaseConfiguration(bucket);
 
         try {
             HttpRequest request = HttpRequest.newBuilder()
@@ -118,9 +181,15 @@ public class SupabaseCatalogStorageService implements CatalogStorageService {
         }
     }
 
-    private void validateConfiguration(String bucket) {
+    private void validateSupabaseConfiguration(String bucket) {
         if (projectUrl.isBlank() || serviceRoleKey.isBlank() || publicBaseUrl.isBlank() || bucket.isBlank()) {
             throw new ProfilePhotoStorageException("Storage do catálogo não está configurado no ambiente.");
+        }
+    }
+
+    private void validateAudioStorageConfiguration() {
+        if (musicS3Bucket == null || musicS3Bucket.isBlank()) {
+            throw new ProfilePhotoStorageException("Storage de áudio não está configurado no ambiente.");
         }
     }
 
@@ -189,5 +258,34 @@ public class SupabaseCatalogStorageService implements CatalogStorageService {
             return "";
         }
         return value.replaceAll("/+$", "");
+    }
+
+    private String buildS3PublicUrl(String objectPath) {
+        String baseUrl = musicS3PublicBaseUrl;
+        if (baseUrl.isBlank()) {
+            baseUrl = "https://%s.s3.%s.amazonaws.com".formatted(musicS3Bucket, s3Region.id());
+        }
+        return "%s/%s".formatted(baseUrl, encodePath(objectPath));
+    }
+
+    private static S3Client createS3Client(String awsRegion, String awsAccessKeyId, String awsSecretAccessKey) {
+        String accessKeyId = awsAccessKeyId == null ? "" : awsAccessKeyId;
+        String secretAccessKey = awsSecretAccessKey == null ? "" : awsSecretAccessKey;
+        var builder = S3Client.builder().region(Region.of(awsRegion));
+        if (!accessKeyId.isBlank() && !secretAccessKey.isBlank()) {
+            builder.credentialsProvider(
+                    StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKeyId, secretAccessKey))
+            );
+        } else {
+            builder.credentialsProvider(DefaultCredentialsProvider.create());
+        }
+        return builder.build();
+    }
+
+    private static String normalizeAwsRegion(String awsRegion) {
+        if (awsRegion == null || awsRegion.isBlank()) {
+            return "us-east-1";
+        }
+        return awsRegion.trim();
     }
 }

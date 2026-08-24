@@ -10,7 +10,7 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.multipart.MultipartFile;
 
-@Tag(name = "Storage", description = "Uploads administrativos para o Supabase Storage")
+@Tag(name = "Storage", description = "Uploads administrativos para armazenamento de catálogo")
 public interface StorageControllerDocs {
 
     @Operation(
@@ -54,7 +54,7 @@ public interface StorageControllerDocs {
 
     @Operation(
             summary = "Enviar áudio",
-            description = "Faz upload de um arquivo de áudio para o bucket público de músicas no Supabase Storage " +
+            description = "Faz upload de um arquivo de áudio para o bucket público de músicas no Amazon S3 " +
                     "e retorna a URL pública do arquivo. Exclusivo para administradores."
     )
     @ApiResponses(value = {
@@ -85,7 +85,7 @@ public interface StorageControllerDocs {
             ),
             @ApiResponse(
                     responseCode = "502",
-                    description = "Falha na comunicação com o Supabase Storage",
+                    description = "Falha na comunicação com o bucket S3",
                     content = @Content(schema = @Schema(hidden = true))
             )
     })
